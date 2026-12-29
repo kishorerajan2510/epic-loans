@@ -1,0 +1,19 @@
+<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Epic Loan Admin (Demo)</title>
+<style>body{font:15px sans-serif;margin:0;padding:16px;background:#f8fafc;color:#002970}input{width:100%;box-sizing:border-box;padding:12px;margin:4px 0;font-size:16px}button{padding:10px 14px;margin:4px 4px 0 0;border:0;border-radius:10px;background:#002970;color:#fff}div.c{background:#fff;border-radius:14px;padding:12px;margin:8px 0;overflow-wrap:anywhere}</style>
+<h2>Admin (demo)</h2><div id="in"><input id="u" placeholder="Admin username"><input id="p" type="password" placeholder="Password"><button id="go">Log in</button></div>
+<div id="app" hidden><div id="stats" class="c"></div><input id="m" placeholder="Announcement"><button id="send">Send</button><button id="csv">Export loans</button><button id="re">Refresh</button><h3>Loan rates % and rewards</h3><div id="cfg" class="c"></div><button id="sv">Save settings</button><h3>Loan applications</h3><div id="loans"></div><h3>Support tickets</h3><div id="tk"></div></div>
+<script>
+let token='',data;const $=i=>document.getElementById(i);
+const api=async(p,b)=>{const r=await fetch('/api/'+p,{method:b?'POST':'GET',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:b&&JSON.stringify(b)});const j=await r.json();if(!r.ok)throw Error(j.error);return j};
+const add=(to,t)=>{const d=document.createElement('div');d.className='c';d.textContent=t;$(to).appendChild(d);return d};
+const load=async()=>{data=await api('admin');const c=await api('config');$('cfg').textContent='';for(const[k,v]of[...Object.entries(c.rates),['checkin',c.checkin],['redeem',c.redeem]]){const l=document.createElement('label'),i=document.createElement('input');i.type='number';i.name=k;i.value=v;l.append(k,i);$('cfg').appendChild(l)}$('in').hidden=true;$('app').hidden=false;$('loans').textContent=$('tk').textContent='';
+$('stats').textContent=`${data.users.length} users · ${data.loans.length} applications · ₹${data.spent} simulated payments · Users: ${data.users.join(', ')}`;
+for(const l of data.loans){const d=add('loans',`${l.user} · ${l.type} ₹${l.amount} · ${l.months} mo · ${l.status} `);for(const s of['Approved','Rejected']){const b=document.createElement('button');b.textContent=s==='Approved'?'Approve':'Reject';b.onclick=run(async()=>{await api('admin/decide',{id:l.id,status:s});await load()});d.appendChild(b)}}
+data.tickets.forEach(t=>add('tk',`${t.user} · ${t.id} · ${t.message}`))};
+const run=f=>()=>f().catch(e=>alert(e.message));
+$('go').onclick=run(async()=>{token=(await api('login',{username:$('u').value,password:$('p').value})).token;await load()});
+$('re').onclick=run(load);
+$('sv').onclick=run(async()=>{const v=Object.fromEntries([...$('cfg').querySelectorAll('input')].map(i=>[i.name,+i.value])),{checkin,redeem,...rates}=v;await api('admin/config',{rates,checkin,redeem});alert('Saved')});
+$('send').onclick=run(async()=>{await api('admin/news',{msg:$('m').value});$('m').value='';alert('Sent')});
+$('csv').onclick=()=>{const q=v=>'"'+String(v).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([['user,type,amount,months,status',...data.loans.map(l=>[l.user,l.type,l.amount,l.months,l.status].map(q).join(','))].join('\n')]));a.download='loans.csv';a.click()};
+</script>
