@@ -1,0 +1,32 @@
+const express=require('express'),crypto=require('crypto'),{Pool}=require('pg');
+const app=express();app.use(express.json({limit:'500kb'}));
+const db=new Pool({connectionString:process.env.DATABASE_URL});
+const SECRET=process.env.JWT_SECRET;
+let ready;
+const init=()=>ready||=db.query('CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,pass TEXT NOT NULL,data TEXT)').then(()=>db.query('CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,status TEXT)')).then(()=>db.query('CREATE TABLE IF NOT EXISTS news(id TEXT PRIMARY KEY,msg TEXT)')).then(()=>db.query('CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT)')).catch(e=>{ready=null;throw e});
+const sign=v=>crypto.createHmac('sha256',SECRET).update(v).digest('base64url');
+const token=u=>{const p=Buffer.from(JSON.stringify({u,exp:Date.now()+7*864e5})).toString('base64url');return p+'.'+sign(p)};
+const hash=(pw,salt=crypto.randomBytes(16).toString('hex'))=>salt+':'+crypto.scryptSync(pw,salt,64).toString('hex');
+const same=(a,b)=>a.length===b.length&&crypto.timingSafeEqual(Buffer.from(a),Buffer.from(b));
+const wrap=f=>(q,r)=>f(q,r).catch(e=>{console.error(e);r.status(500).json({error:'Server error'})});
+app.use(wrap2);
+async function wrap2(q,r,next){try{if(!SECRET||SECRET.length<16)throw Error('Set JWT_SECRET');await init();next()}catch(e){console.error(e);r.status(503).json({error:'Server not configured'})}}
+const creds=(q,r)=>{const{username,password}=q.body||{};if(!/^\w{3,20}$/.test(username||'')||typeof password!=='string'||password.length<8||password.length>100){r.status(400).json({error:'Invalid username or password format'});return}return{u:username.toLowerCase(),p:password}};
+app.post('/api/register',wrap(async(q,r)=>{const c=creds(q,r);if(!c)return;const x=await db.query('INSERT INTO users(username,pass) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING username',[c.u,hash(c.p)]);if(!x.rows.length)return r.status(409).json({error:'Username taken'});r.json({token:token(c.u)})}));
+app.post('/api/login',wrap(async(q,r)=>{const c=creds(q,r);if(!c)return;const{rows:[u]}=await db.query('SELECT pass FROM users WHERE username=$1',[c.u]);if(!u||!same(hash(c.p,u.pass.split(':')[0]),u.pass))return r.status(401).json({error:'Wrong username or password'});r.json({token:token(c.u)})}));
+const auth=(q,r,next)=>{const[p,s]=(q.headers.authorization||'').slice(7).split('.');if(p&&s&&same(s,sign(p))){const t=JSON.parse(Buffer.from(p,'base64url'));if(t.exp>Date.now()){q.u=t.u;return next()}}r.status(401).json({error:'Please log in again'})};
+app.get('/api/state',auth,wrap(async(q,r)=>{const{rows:[u]}=await db.query('SELECT data FROM users WHERE username=$1',[q.u]);r.json({data:u?.data?JSON.parse(u.data):null})}));
+app.put('/api/state',auth,wrap(async(q,r)=>{if(!q.body?.data||typeof q.body.data!=='object')return r.status(400).json({error:'No data'});await db.query('UPDATE users SET data=$1 WHERE username=$2',[JSON.stringify(q.body.data),q.u]);r.json({ok:true})}));
+const admin=(q,r,next)=>(process.env.ADMIN_USERS||'').toLowerCase().split(',').includes(q.u)?next():r.status(403).json({error:'Admins only'});
+const inbox=async()=>({decisions:Object.fromEntries((await db.query('SELECT id,status FROM decisions')).rows.map(x=>[x.id,x.status])),news:(await db.query('SELECT id,msg FROM news')).rows});
+app.get('/api/inbox',auth,wrap(async(q,r)=>{const i=await inbox();i.decisions=Object.fromEntries(Object.entries(i.decisions).filter(([k])=>k.startsWith(q.u+':')).map(([k,v])=>[k.split(':')[1],v]));r.json(i)}));
+app.get('/api/admin',auth,admin,wrap(async(q,r)=>{const{rows}=await db.query('SELECT username,data FROM users');const{decisions}=await inbox();const loans=[],tickets=[];let spent=0;
+const get=(d,k)=>{try{return JSON.parse(d[k])||[]}catch(e){return[]}};
+for(const u of rows){const d=JSON.parse(u.data||'{}');for(const a of[].concat(get(d,'xApps')))loans.push({id:u.username+':'+a.at,user:u.username,type:a.t,amount:a.a,months:a.m,status:decisions[u.username+':'+a.at]||'Pending'});for(const t of[].concat(get(d,'xTickets')))tickets.push({user:u.username,id:t.id,message:t.m});for(const x of[].concat(get(d,'xWallet').tx||[]))spent+=+x.am||0}
+r.json({users:rows.map(u=>u.username),loans,tickets,spent})}));
+app.post('/api/admin/decide',auth,admin,wrap(async(q,r)=>{const{id,status}=q.body||{};if(typeof id!=='string'||!['Approved','Rejected'].includes(status))return r.status(400).json({error:'Bad request'});await db.query('INSERT INTO decisions(id,status) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET status=$2',[id,status]);r.json({ok:true})}));
+app.post('/api/admin/news',auth,admin,wrap(async(q,r)=>{const m=String(q.body?.msg||'').trim().slice(0,200);if(!m)return r.status(400).json({error:'Empty'});await db.query('INSERT INTO news(id,msg) VALUES($1,$2)',[crypto.randomUUID(),m]);r.json({ok:true})}));
+const config=async()=>{const{rows:[x]}=await db.query("SELECT v FROM settings WHERE k='config'");return x?JSON.parse(x.v):{rates:{Personal:12,Education:9.5,Business:14,Home:10.5},checkin:10,redeem:50}};
+app.get('/api/config',wrap(async(q,r)=>r.json(await config())));
+app.post('/api/admin/config',auth,admin,wrap(async(q,r)=>{const{rates,checkin,redeem}=q.body||{};const ok=n=>typeof n==='number'&&n>0&&n<=1000;if(!rates||!['Personal','Education','Business','Home'].every(k=>ok(rates[k])&&rates[k]<=50)||!ok(checkin)||!ok(redeem))return r.status(400).json({error:'Invalid values'});await db.query("INSERT INTO settings(k,v) VALUES('config',$1) ON CONFLICT(k) DO UPDATE SET v=$1",[JSON.stringify({rates,checkin,redeem})]);r.json({ok:true})}));
+module.exports=app;
